@@ -4,9 +4,21 @@ import Foundation
 public final class Logger: @unchecked Sendable {
   public static let shared = Logger()
 
-  public var isEnabled: Bool = false
-
   private let lock = NSLock()
+  private var enabled = false
+
+  public var isEnabled: Bool {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return enabled
+    }
+    set {
+      lock.lock()
+      enabled = newValue
+      lock.unlock()
+    }
+  }
 
   private init() {}
 

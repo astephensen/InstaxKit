@@ -6,25 +6,29 @@ public struct PacketDecoder: Sendable {
 
   /// Decode a packet from raw bytes.
   public func decode(_ data: Data) throws -> DecodedPacket {
-    guard data.count >= 16 else {
+    guard data.count >= 4 else {
       throw PacketError.invalidLength
     }
 
     // Decode header
-    let mode = PacketMode(rawValue: data[0]) ?? .response
+    guard let mode = PacketMode(rawValue: data[0]) else {
+      throw PacketError.unknownPacketMode
+    }
     guard let type = PacketType(rawValue: data[1]) else {
       throw PacketError.unknownPacketType
     }
 
-    let length = data.uint16(at: 2)
-    let sessionTime = data.uint32(at: 4)
+    let length = Int(data.uint16(at: 2))
+    let minimumLength = mode == .command ? 16 : 20
 
-    guard data.count >= length else {
+    guard length >= minimumLength, data.count >= length else {
       throw PacketError.invalidLength
     }
 
+    let sessionTime = data.uint32(at: 4)
+
     // Validate checksum and end bytes
-    try validatePacket(data, length: Int(length))
+    try validatePacket(data, length: length)
 
     let header: PacketHeader
     let payloadOffset: Int
@@ -35,12 +39,12 @@ public struct PacketDecoder: Sendable {
       header = PacketHeader(
         mode: mode,
         type: type,
-        length: length,
+        length: UInt16(length),
         sessionTime: sessionTime,
         pinCode: pinCode
       )
       payloadOffset = 12
-      payloadLength = Int(length) - 16
+      payloadLength = length - 16
     } else {
       let returnCode = ResponseCode(rawValue: data[12])
       let ejecting = (data[14] >> 2) != 0
@@ -50,7 +54,7 @@ public struct PacketDecoder: Sendable {
       header = PacketHeader(
         mode: mode,
         type: type,
-        length: length,
+        length: UInt16(length),
         sessionTime: sessionTime,
         returnCode: returnCode,
         ejecting: ejecting,
@@ -58,7 +62,7 @@ public struct PacketDecoder: Sendable {
         printsRemaining: printsRemaining
       )
       payloadOffset = 16
-      payloadLength = Int(length) - 20
+      payloadLength = length - 20
     }
 
     let payload = if payloadLength > 0, data.count > payloadOffset {
@@ -71,7 +75,7 @@ public struct PacketDecoder: Sendable {
   }
 
   private func validatePacket(_ data: Data, length: Int) throws {
-    guard data.count >= length else {
+    guard length >= 4, data.count >= length else {
       throw PacketError.invalidLength
     }
 

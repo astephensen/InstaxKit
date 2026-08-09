@@ -179,11 +179,11 @@ struct BatteryIndicator: View {
 
   var batteryColor: Color {
     if level <= 1 {
-      return .red
+      .red
     } else if level <= 3 {
-      return .orange
+      .orange
     } else {
-      return .green
+      .green
     }
   }
 }

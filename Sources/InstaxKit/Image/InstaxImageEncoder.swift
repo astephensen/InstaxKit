@@ -1,13 +1,6 @@
 import CoreGraphics
 import Foundation
-
-#if canImport(AppKit)
-  import AppKit
-#endif
-
-#if canImport(UIKit)
-  import UIKit
-#endif
+import ImageIO
 
 /// Encodes images for Instax printers.
 ///
@@ -30,7 +23,7 @@ public struct InstaxImageEncoder: Sendable {
     let expectedWidth = model.imageWidth
     let expectedHeight = model.imageHeight
 
-    guard image.width == expectedWidth && image.height == expectedHeight else {
+    guard image.width == expectedWidth, image.height == expectedHeight else {
       throw ImageError.invalidDimensions(
         expected: (expectedWidth, expectedHeight),
         actual: (image.width, image.height)
@@ -38,25 +31,19 @@ public struct InstaxImageEncoder: Sendable {
     }
 
     if model == .sp1 {
-      return encodeAsJPEG(image)
+      return try encodeAsJPEG(image)
     }
 
-    return encodeChannelSeparated(image)
+    return try encodeChannelSeparated(image)
   }
 
   /// Encode in channel-separated format (SP-2, SP-3)
-  private func encodeChannelSeparated(_ image: CGImage) -> Data {
+  private func encodeChannelSeparated(_ image: CGImage) throws -> Data {
     let width = model.imageWidth
     let height = model.imageHeight
-
-    guard let dataProvider = image.dataProvider,
-          let pixelData = dataProvider.data as Data?
-    else {
-      return Data()
-    }
-
-    let bytesPerPixel = image.bitsPerPixel / 8
-    let bytesPerRow = image.bytesPerRow
+    let pixelData = try normalizedRGBABytes(from: image)
+    let bytesPerPixel = 4
+    let bytesPerRow = width * bytesPerPixel
 
     let totalBytes = width * height * 3
     var encodedBytes = [UInt8](repeating: 0, count: totalBytes)
@@ -95,27 +82,59 @@ public struct InstaxImageEncoder: Sendable {
     return Data(encodedBytes)
   }
 
+  /// Render any valid CGImage layout into a predictable, opaque RGBA8 sRGB buffer.
+  private func normalizedRGBABytes(from image: CGImage) throws -> [UInt8] {
+    let width = image.width
+    let height = image.height
+    var pixels = [UInt8](repeating: 0, count: width * height * 4)
+    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+          let context = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+          )
+    else {
+      throw ImageError.processingFailed
+    }
+
+    context.setFillColor(CGColor(gray: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return pixels
+  }
+
   /// Encode as JPEG (SP-1)
-  private func encodeAsJPEG(_ image: CGImage) -> Data {
-    #if canImport(AppKit)
-      let nsImage = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-      guard let tiffData = nsImage.tiffRepresentation,
-        let bitmapImage = NSBitmapImageRep(data: tiffData),
-        let jpegData = bitmapImage.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-      else {
-        return Data()
-      }
-      return jpegData
-    #elseif canImport(UIKit)
-      let uiImage = UIImage(cgImage: image)
-      return uiImage.jpegData(compressionQuality: 0.9) ?? Data()
-    #else
-      return Data()
-    #endif
+  private func encodeAsJPEG(_ image: CGImage) throws -> Data {
+    let data = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else {
+      throw ImageError.processingFailed
+    }
+
+    let properties = [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary
+    CGImageDestinationAddImage(destination, image, properties)
+    guard CGImageDestinationFinalize(destination) else {
+      throw ImageError.processingFailed
+    }
+    return data as Data
   }
 
   /// Decode image data back to a CGImage (for testing/preview).
   public func decode(_ data: Data) throws -> CGImage {
+    if model == .sp1 {
+      guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+      else {
+        throw ImageError.invalidData
+      }
+      return image
+    }
+
     let width = model.imageWidth
     let height = model.imageHeight
 
@@ -175,8 +194,19 @@ public struct InstaxImageEncoder: Sendable {
 }
 
 /// Image processing errors.
-public enum ImageError: Error, Sendable {
+public enum ImageError: Error, Sendable, LocalizedError {
   case invalidDimensions(expected: (Int, Int), actual: (Int, Int))
   case processingFailed
   case invalidData
+
+  public var errorDescription: String? {
+    switch self {
+    case let .invalidDimensions(expected, actual):
+      "Invalid image dimensions: expected \(expected.0)×\(expected.1), received \(actual.0)×\(actual.1)"
+    case .processingFailed:
+      "Image processing failed"
+    case .invalidData:
+      "Invalid encoded image data"
+    }
+  }
 }

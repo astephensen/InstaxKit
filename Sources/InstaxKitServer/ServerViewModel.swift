@@ -51,6 +51,11 @@ class ServerViewModel: ObservableObject {
         Task { @MainActor in
           self?.connectionCount = count
         }
+      },
+      onRunningChange: { [weak self] isRunning in
+        Task { @MainActor in
+          self?.isRunning = isRunning
+        }
       }
     )
 
@@ -60,6 +65,7 @@ class ServerViewModel: ObservableObject {
         isRunning = true
         lastActivity = "Server started on port \(port)"
       } catch {
+        isRunning = false
         lastActivity = "Failed to start: \(error.localizedDescription)"
       }
     }

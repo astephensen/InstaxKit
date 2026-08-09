@@ -15,6 +15,7 @@ public actor SocketConnection {
 
   /// Connect to the printer.
   public func connect(timeout: TimeInterval = 5) async throws {
+    let timeoutNanoseconds = try Self.timeoutNanoseconds(from: timeout)
     guard let nwPort = NWEndpoint.Port(rawValue: port) else {
       throw ConnectionError.connectionFailed("Invalid port: \(port)")
     }
@@ -27,38 +28,35 @@ public actor SocketConnection {
     let parameters = NWParameters.tcp
     parameters.prohibitedInterfaceTypes = [.cellular]
 
-    let connection = NWConnection(to: endpoint, using: parameters)
-    self.connection = connection
+    connection?.cancel()
 
-    return try await withCheckedThrowingContinuation { continuation in
-      let completionState = CompletionState()
+    let newConnection = NWConnection(to: endpoint, using: parameters)
+    connection = newConnection
+    let connectionQueue = queue
 
-      @Sendable func complete(with result: Result<Void, Error>) {
-        guard completionState.tryComplete() else { return }
-        continuation.resume(with: result)
-      }
-
-      connection.stateUpdateHandler = { state in
-        switch state {
-        case .ready:
-          complete(with: .success(()))
-        case let .failed(error):
-          complete(with: .failure(ConnectionError.connectionFailed(error.localizedDescription)))
-        case .cancelled:
-          complete(with: .failure(ConnectionError.cancelled))
-        default:
-          break
+    do {
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask {
+          try await Self.waitUntilReady(newConnection, queue: connectionQueue)
         }
-      }
+        group.addTask {
+          try await Task.sleep(nanoseconds: timeoutNanoseconds)
+          newConnection.cancel()
+          throw ConnectionError.timeout
+        }
 
-      connection.start(queue: self.queue)
-
-      // Timeout
-      Task {
-        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-        connection.cancel()
-        complete(with: .failure(ConnectionError.timeout))
+        defer { group.cancelAll() }
+        guard let result = try await group.next() else {
+          throw ConnectionError.cancelled
+        }
+        return result
       }
+    } catch {
+      newConnection.cancel()
+      if connection === newConnection {
+        connection = nil
+      }
+      throw error
     }
   }
 
@@ -105,32 +103,87 @@ public actor SocketConnection {
   }
 
   private func receiveExact(_ length: Int, from connection: NWConnection, timeout: TimeInterval) async throws -> Data {
-    try await withCheckedThrowingContinuation { continuation in
-      let completionState = CompletionState()
+    guard length > 0 else { return Data() }
+    let timeoutNanoseconds = try Self.timeoutNanoseconds(from: timeout)
 
-      @Sendable func complete(with result: Result<Data, Error>) {
-        guard completionState.tryComplete() else { return }
-        continuation.resume(with: result)
-      }
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        let completionState = CompletionState()
+        let timeoutTask = Task {
+          do {
+            try await Task.sleep(nanoseconds: timeoutNanoseconds)
+          } catch is CancellationError {
+            return
+          } catch {
+            guard completionState.tryComplete() else { return }
+            connection.cancel()
+            continuation.resume(throwing: error)
+            return
+          }
 
-      connection.receive(minimumIncompleteLength: length, maximumLength: length) { data, _, _, error in
-        if let error {
-          complete(with: .failure(ConnectionError.receiveFailed(error.localizedDescription)))
-        } else if let data, data.count >= length {
-          complete(with: .success(data))
-        } else if let data {
-          complete(with: .failure(ConnectionError.incompleteData(expected: length, received: data.count)))
-        } else {
-          complete(with: .failure(ConnectionError.noData))
+          guard completionState.tryComplete() else { return }
+          connection.cancel()
+          continuation.resume(throwing: ConnectionError.timeout)
+        }
+
+        connection.receive(minimumIncompleteLength: length, maximumLength: length) { data, _, _, error in
+          guard completionState.tryComplete() else { return }
+          timeoutTask.cancel()
+
+          if let error {
+            continuation.resume(throwing: ConnectionError.receiveFailed(error.localizedDescription))
+          } else if let data, data.count >= length {
+            continuation.resume(returning: data)
+          } else if let data {
+            continuation.resume(
+              throwing: ConnectionError.incompleteData(expected: length, received: data.count)
+            )
+          } else {
+            continuation.resume(throwing: ConnectionError.noData)
+          }
         }
       }
-
-      // Timeout
-      Task {
-        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-        complete(with: .failure(ConnectionError.timeout))
-      }
+    } onCancel: {
+      connection.cancel()
     }
+  }
+
+  private nonisolated static func waitUntilReady(
+    _ connection: NWConnection,
+    queue: DispatchQueue
+  ) async throws {
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        let completionState = CompletionState()
+
+        connection.stateUpdateHandler = { state in
+          guard completionState.tryCompleteIfTerminal(state) else { return }
+
+          switch state {
+          case .ready:
+            continuation.resume()
+          case let .failed(error):
+            continuation.resume(throwing: ConnectionError.connectionFailed(error.localizedDescription))
+          case .cancelled:
+            continuation.resume(throwing: ConnectionError.cancelled)
+          default:
+            break
+          }
+        }
+
+        connection.start(queue: queue)
+      }
+    } onCancel: {
+      connection.cancel()
+    }
+  }
+
+  private nonisolated static func timeoutNanoseconds(from timeout: TimeInterval) throws -> UInt64 {
+    let maximumSeconds = Double(UInt64.max) / 1_000_000_000
+    guard timeout.isFinite, timeout > 0, timeout <= maximumSeconds else {
+      throw ConnectionError.timeout
+    }
+    return UInt64(timeout * 1_000_000_000)
   }
 
   /// Close the connection.
@@ -167,10 +220,19 @@ private final class CompletionState: @unchecked Sendable {
     didComplete = true
     return true
   }
+
+  func tryCompleteIfTerminal(_ state: NWConnection.State) -> Bool {
+    switch state {
+    case .ready, .failed, .cancelled:
+      tryComplete()
+    default:
+      false
+    }
+  }
 }
 
 /// Connection errors.
-public enum ConnectionError: Error, Sendable, CustomStringConvertible {
+public enum ConnectionError: Error, Sendable, CustomStringConvertible, LocalizedError {
   case notConnected
   case connectionFailed(String)
   case sendFailed(String)
@@ -200,4 +262,6 @@ public enum ConnectionError: Error, Sendable, CustomStringConvertible {
       "Incomplete data: expected \(expected) bytes, received \(received)"
     }
   }
+
+  public var errorDescription: String? { description }
 }

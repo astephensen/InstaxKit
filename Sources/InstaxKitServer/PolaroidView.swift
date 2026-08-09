@@ -90,7 +90,6 @@ struct PolaroidView: View {
           Spacer()
         }
         .frame(width: displayWidth, height: displayHeight)
-
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

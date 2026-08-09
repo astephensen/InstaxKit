@@ -98,11 +98,10 @@ struct PrintCommand: AsyncParsableCommand {
     let targetAspect = CGFloat(targetWidth) / CGFloat(targetHeight)
     let sourceAspect = sourceWidth / sourceHeight
 
-    let scale: CGFloat
-    if sourceAspect > targetAspect {
-      scale = CGFloat(targetHeight) / sourceHeight
+    let scale = if sourceAspect > targetAspect {
+      CGFloat(targetHeight) / sourceHeight
     } else {
-      scale = CGFloat(targetWidth) / sourceWidth
+      CGFloat(targetWidth) / sourceWidth
     }
 
     let scaledWidth = sourceWidth * scale

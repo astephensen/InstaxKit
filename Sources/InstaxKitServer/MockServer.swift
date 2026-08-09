@@ -12,6 +12,7 @@ actor MockServer {
   private let onImageReceived: @Sendable (Data) -> Void
   private let onActivity: @Sendable (String) -> Void
   private let onConnectionChange: @Sendable (Int) -> Void
+  private let onRunningChange: @Sendable (Bool) -> Void
 
   private var listener: NWListener?
   private var connections: [NWConnection] = []
@@ -30,7 +31,8 @@ actor MockServer {
     printsRemaining: Int,
     onImageReceived: @escaping @Sendable (Data) -> Void,
     onActivity: @escaping @Sendable (String) -> Void,
-    onConnectionChange: @escaping @Sendable (Int) -> Void
+    onConnectionChange: @escaping @Sendable (Int) -> Void,
+    onRunningChange: @escaping @Sendable (Bool) -> Void
   ) {
     self.port = port
     self.model = model
@@ -39,6 +41,7 @@ actor MockServer {
     self.onImageReceived = onImageReceived
     self.onActivity = onActivity
     self.onConnectionChange = onConnectionChange
+    self.onRunningChange = onRunningChange
   }
 
   func updateSettings(battery: Int, printsRemaining: Int) {
@@ -46,35 +49,62 @@ actor MockServer {
     self.printsRemaining = printsRemaining
   }
 
-  func start() throws {
+  func start() async throws {
+    guard listener == nil else { throw MockServerError.alreadyRunning }
+
     let parameters = NWParameters.tcp
-    listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
+    let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
+    self.listener = listener
 
-    listener?.stateUpdateHandler = { [weak self] state in
-      guard let self else { return }
-      switch state {
-      case .ready:
-        self.onActivity("Listening on port \(self.port)")
-      case let .failed(error):
-        self.onActivity("Listener failed: \(error)")
-      default:
-        break
-      }
-    }
-
-    listener?.newConnectionHandler = { [weak self] connection in
+    listener.newConnectionHandler = { [weak self] connection in
       guard let self else { return }
       Task {
         await self.handleConnection(connection)
       }
     }
 
-    listener?.start(queue: queue)
+    do {
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          let completionState = ListenerStartState()
+          listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+              onActivity("Listening on port \(port)")
+              onRunningChange(true)
+              guard completionState.tryComplete() else { return }
+              continuation.resume()
+            case let .failed(error):
+              onActivity("Listener failed: \(error)")
+              onRunningChange(false)
+              guard completionState.tryComplete() else { return }
+              continuation.resume(throwing: error)
+            case .cancelled:
+              onRunningChange(false)
+              guard completionState.tryComplete() else { return }
+              continuation.resume(throwing: MockServerError.listenerCancelled)
+            default:
+              break
+            }
+          }
+
+          listener.start(queue: queue)
+        }
+      } onCancel: {
+        listener.cancel()
+      }
+    } catch {
+      listener.cancel()
+      self.listener = nil
+      throw error
+    }
   }
 
   func stop() {
     listener?.cancel()
     listener = nil
+    onRunningChange(false)
     for connection in connections {
       switch connection.state {
       case .cancelled, .failed:
@@ -94,7 +124,7 @@ actor MockServer {
       guard let self else { return }
       switch state {
       case .ready:
-        self.onActivity("Client connected")
+        onActivity("Client connected")
         Task {
           await self.receiveData(from: connection)
         }
@@ -102,12 +132,12 @@ actor MockServer {
         Task {
           await self.removeConnection(connection)
         }
-        self.onActivity("Client disconnected")
+        onActivity("Client disconnected")
       case let .failed(error):
         Task {
           await self.removeConnection(connection)
         }
-        self.onActivity("Connection failed: \(error)")
+        onActivity("Connection failed: \(error)")
       default:
         break
       }
@@ -128,6 +158,8 @@ actor MockServer {
         let response = try await handlePacket(data)
         connection.send(content: response, completion: .contentProcessed { _ in })
       } catch {
+        connection.cancel()
+        removeConnection(connection)
         break
       }
     }
@@ -136,13 +168,27 @@ actor MockServer {
   private func receivePacket(from connection: NWConnection) async throws -> Data {
     let header = try await receiveExact(4, from: connection)
     let length = Int((UInt16(header[2]) << 8) | UInt16(header[3]))
+    guard length >= 4 else { throw MockServerError.invalidPacket }
     let remaining = try await receiveExact(length - 4, from: connection)
     return header + remaining
   }
 
   private func receiveExact(_ count: Int, from connection: NWConnection) async throws -> Data {
+    guard count > 0 else { return Data() }
+
+    var result = Data()
+    while result.count < count {
+      let remaining = count - result.count
+      let chunk = try await receiveChunk(maximumLength: remaining, from: connection)
+      guard !chunk.isEmpty else { throw MockServerError.noData }
+      result.append(chunk)
+    }
+    return result
+  }
+
+  private func receiveChunk(maximumLength: Int, from connection: NWConnection) async throws -> Data {
     try await withCheckedThrowingContinuation { continuation in
-      connection.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
+      connection.receive(minimumIncompleteLength: 1, maximumLength: maximumLength) { data, _, _, error in
         if let error {
           continuation.resume(throwing: error)
         } else if let data {
@@ -268,7 +314,8 @@ actor MockServer {
     case .sendImage:
       let imagePacket = try packet.decodePayload(SendImagePayload.self)
       receivedImageData.append(imagePacket.imageData)
-      let percent = expectedImageLength > 0 ? Int(Double(receivedImageData.count) / Double(expectedImageLength) * 100) : 0
+      let percent = expectedImageLength > 0 ? Int(Double(receivedImageData.count) / Double(expectedImageLength) * 100) :
+        0
       onActivity("→ Image segment \(imagePacket.sequenceNumber) (\(percent)%)")
       let response = SendImagePayload(sequenceNumber: imagePacket.sequenceNumber)
       return encoder.encodeResponse(
@@ -329,5 +376,21 @@ actor MockServer {
 }
 
 enum MockServerError: Error {
+  case alreadyRunning
+  case listenerCancelled
   case noData
+  case invalidPacket
+}
+
+private final class ListenerStartState: @unchecked Sendable {
+  private let lock = NSLock()
+  private var completed = false
+
+  func tryComplete() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !completed else { return false }
+    completed = true
+    return true
+  }
 }

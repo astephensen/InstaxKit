@@ -8,11 +8,14 @@ public actor MockPrinter {
   private var listener: NWListener?
   private var connections: [NWConnection] = []
   private let queue = DispatchQueue(label: "com.instaxkit.mockserver")
+  private let outputDirectory: URL?
 
   public var battery: Int = 5
   public var printsRemaining: Int = 10
   public var totalPrints: UInt32 = 100
   public let model: PrinterModel
+  public var forcedReturnCode: ResponseCode?
+  public private(set) var listeningPort: UInt16?
 
   private let encoder = PacketEncoder()
   private let decoder = PacketDecoder()
@@ -20,46 +23,86 @@ public actor MockPrinter {
   private var receivedImageData = Data()
   private var expectedImageLength: UInt32 = 0
 
-  public init(port: UInt16 = 8080, battery: Int = 5, printsRemaining: Int = 10, model: PrinterModel = .sp2) {
+  public init(
+    port: UInt16 = 8080,
+    battery: Int = 5,
+    printsRemaining: Int = 10,
+    model: PrinterModel = .sp2,
+    forcedReturnCode: ResponseCode? = nil,
+    outputDirectory: URL? = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+  ) {
     self.port = port
-    self.battery = battery
-    self.printsRemaining = printsRemaining
+    self.battery = min(max(battery, 0), 7)
+    self.printsRemaining = min(max(printsRemaining, 0), 15)
     self.model = model
+    self.forcedReturnCode = forcedReturnCode
+    self.outputDirectory = outputDirectory
   }
+
+  public var receivedImageByteCount: Int { receivedImageData.count }
 
   private var modelName: String {
     model.displayName
   }
 
+  private var responseCode: ResponseCode {
+    forcedReturnCode ?? .ready
+  }
+
   /// Start the mock server.
   public func start() async throws {
+    guard listener == nil else { throw MockServerError.alreadyRunning }
+
     let parameters = NWParameters.tcp
-    listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
-
-    listener?.stateUpdateHandler = { state in
-      switch state {
-      case .ready:
-        print("Mock printer listening on port \(self.port)")
-      case let .failed(error):
-        print("Listener failed: \(error)")
-      default:
-        break
-      }
-    }
-
-    listener?.newConnectionHandler = { [weak self] connection in
+    let requestedPort = port == 0 ? NWEndpoint.Port.any : NWEndpoint.Port(rawValue: port)!
+    let listener = try NWListener(using: parameters, on: requestedPort)
+    self.listener = listener
+    listener.newConnectionHandler = { [weak self] connection in
       Task { [weak self] in
         await self?.handleConnection(connection)
       }
     }
 
-    listener?.start(queue: queue)
+    do {
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          let completionState = ListenerStartState()
+          listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+              guard completionState.tryComplete() else { return }
+              continuation.resume()
+            case let .failed(error):
+              guard completionState.tryComplete() else { return }
+              continuation.resume(throwing: error)
+            case .cancelled:
+              guard completionState.tryComplete() else { return }
+              continuation.resume(throwing: MockServerError.listenerCancelled)
+            default:
+              break
+            }
+          }
+
+          listener.start(queue: queue)
+        }
+      } onCancel: {
+        listener.cancel()
+      }
+    } catch {
+      listener.cancel()
+      self.listener = nil
+      throw error
+    }
+
+    listeningPort = listener.port?.rawValue
+    print("Mock printer listening on port \(listeningPort ?? port)")
   }
 
   /// Stop the mock server.
   public func stop() {
     listener?.cancel()
     listener = nil
+    listeningPort = nil
     for connection in connections {
       connection.cancel()
     }
@@ -78,14 +121,24 @@ public actor MockPrinter {
         }
       case let .failed(error):
         print("Connection failed: \(error)")
+        Task { [weak self] in
+          await self?.removeConnection(connection)
+        }
       case .cancelled:
         print("Client disconnected")
+        Task { [weak self] in
+          await self?.removeConnection(connection)
+        }
       default:
         break
       }
     }
 
     connection.start(queue: queue)
+  }
+
+  private func removeConnection(_ connection: NWConnection) {
+    connections.removeAll { $0 === connection }
   }
 
   private func receiveData(from connection: NWConnection) async {
@@ -100,6 +153,8 @@ public actor MockPrinter {
         })
       } catch {
         print("Receive error: \(error)")
+        connection.cancel()
+        removeConnection(connection)
         break
       }
     }
@@ -109,6 +164,7 @@ public actor MockPrinter {
     // First read 4 bytes to get length
     let header = try await receiveExact(4, from: connection)
     let length = Int((UInt16(header[2]) << 8) | UInt16(header[3]))
+    guard length >= 4 else { throw MockServerError.invalidPacket }
 
     // Read the rest
     let remaining = try await receiveExact(length - 4, from: connection)
@@ -116,8 +172,21 @@ public actor MockPrinter {
   }
 
   private func receiveExact(_ count: Int, from connection: NWConnection) async throws -> Data {
+    guard count > 0 else { return Data() }
+
+    var result = Data()
+    while result.count < count {
+      let remaining = count - result.count
+      let chunk = try await receiveChunk(maximumLength: remaining, from: connection)
+      guard !chunk.isEmpty else { throw MockServerError.noData }
+      result.append(chunk)
+    }
+    return result
+  }
+
+  private func receiveChunk(maximumLength: Int, from connection: NWConnection) async throws -> Data {
     try await withCheckedThrowingContinuation { continuation in
-      connection.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
+      connection.receive(minimumIncompleteLength: 1, maximumLength: maximumLength) { data, _, _, error in
         if let error {
           continuation.resume(throwing: error)
         } else if let data {
@@ -141,7 +210,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .printerVersion,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining,
         payload: payload.encode()
@@ -152,7 +221,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .modelName,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining,
         payload: payload.encode()
@@ -163,7 +232,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .printCount,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining,
         payload: payload.encode()
@@ -179,7 +248,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .specifications,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining,
         payload: payload.encode()
@@ -191,7 +260,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .prePrint,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining,
         payload: response.encode()
@@ -201,7 +270,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .lockDevice,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining
       )
@@ -211,7 +280,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .reset,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining
       )
@@ -225,7 +294,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .prepImage,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining,
         payload: response.encode()
@@ -241,7 +310,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .sendImage,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining,
         payload: response.encode()
@@ -251,12 +320,12 @@ public actor MockPrinter {
       print("Print initiated! Received \(receivedImageData.count) bytes of image data")
       // Save the image if we received a complete one
       if receivedImageData.count > 0 {
-        await saveReceivedImage()
+        saveReceivedImage()
       }
       return encoder.encodeResponse(
         type: .type83,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining
       )
@@ -265,7 +334,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .type195,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining
       )
@@ -275,7 +344,7 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: .setLockState,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining,
         payload: payload.encode()
@@ -285,21 +354,21 @@ public actor MockPrinter {
       return encoder.encodeResponse(
         type: packet.header.type,
         sessionTime: sessionTime,
-        returnCode: .ready,
+        returnCode: responseCode,
         battery: battery,
         printsRemaining: printsRemaining
       )
     }
   }
 
-  private func saveReceivedImage() async {
-    let documentsPath = FileManager.default.currentDirectoryPath
+  private func saveReceivedImage() {
+    guard let outputDirectory else { return }
     let filename = "received_image_\(Date().timeIntervalSince1970).raw"
-    let filepath = (documentsPath as NSString).appendingPathComponent(filename)
+    let fileURL = outputDirectory.appendingPathComponent(filename)
 
     do {
-      try receivedImageData.write(to: URL(fileURLWithPath: filepath))
-      print("Saved received image to: \(filepath)")
+      try receivedImageData.write(to: fileURL)
+      print("Saved received image to: \(fileURL.path)")
     } catch {
       print("Failed to save image: \(error)")
     }
@@ -307,7 +376,35 @@ public actor MockPrinter {
 }
 
 /// Mock server errors.
-public enum MockServerError: Error {
+public enum MockServerError: Error, Sendable, LocalizedError {
+  case alreadyRunning
+  case listenerCancelled
   case noData
   case invalidPacket
+
+  public var errorDescription: String? {
+    switch self {
+    case .alreadyRunning:
+      "The mock printer is already running."
+    case .listenerCancelled:
+      "The mock printer listener was cancelled before it became ready."
+    case .noData:
+      "The client closed the connection without sending data."
+    case .invalidPacket:
+      "The client sent an invalid packet."
+    }
+  }
+}
+
+private final class ListenerStartState: @unchecked Sendable {
+  private let lock = NSLock()
+  private var completed = false
+
+  func tryComplete() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !completed else { return false }
+    completed = true
+    return true
+  }
 }

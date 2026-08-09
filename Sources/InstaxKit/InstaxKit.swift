@@ -6,7 +6,7 @@
 /// let info = try await printer.getInfo()
 /// print("Model: \(info.modelName), Battery: \(info.battery)")
 ///
-/// try await printer.print(imageAt: imageURL) { progress in
+/// try await printer.print(image: image) { progress in
 ///     print("\(progress.percentage)% - \(progress.message)")
 /// }
 /// ```
@@ -41,30 +41,33 @@ public enum InstaxKit {
 
     do {
       try await base.connect()
-      defer {
-        Task { await base.close() }
+
+      do {
+        let modelNamePacket = try await base.getModelName()
+        let modelPayload = try modelNamePacket.decodePayload(ModelNamePayload.self)
+
+        debugLog("Detected model: \(modelPayload.modelName)")
+
+        // Parse model name to determine type
+        let modelName = modelPayload.modelName.uppercased()
+        let detectedModel: PrinterModel
+        if modelName.contains("SP-1") || modelName.contains("SP1") {
+          detectedModel = .sp1
+        } else if modelName.contains("SP-2") || modelName.contains("SP2") {
+          detectedModel = .sp2
+        } else if modelName.contains("SP-3") || modelName.contains("SP3") {
+          detectedModel = .sp3
+        } else {
+          throw PrinterDetectionError.unknownModel(modelPayload.modelName)
+        }
+
+        await base.close()
+        debugLog("Creating printer instance for \(detectedModel)")
+        return printer(model: detectedModel, host: host, port: port, pinCode: pinCode)
+      } catch {
+        await base.close()
+        throw error
       }
-
-      let modelNamePacket = try await base.getModelName()
-      let modelPayload = try modelNamePacket.decodePayload(ModelNamePayload.self)
-
-      debugLog("Detected model: \(modelPayload.modelName)")
-
-      // Parse model name to determine type
-      let modelName = modelPayload.modelName.uppercased()
-      let detectedModel: PrinterModel
-      if modelName.contains("SP-1") || modelName.contains("SP1") {
-        detectedModel = .sp1
-      } else if modelName.contains("SP-2") || modelName.contains("SP2") {
-        detectedModel = .sp2
-      } else if modelName.contains("SP-3") || modelName.contains("SP3") {
-        detectedModel = .sp3
-      } else {
-        throw PrinterDetectionError.unknownModel(modelPayload.modelName)
-      }
-
-      debugLog("Creating printer instance for \(detectedModel)")
-      return printer(model: detectedModel, host: host, port: port, pinCode: pinCode)
     } catch {
       debugLog("Auto-detection failed: \(error)")
       throw error
@@ -73,7 +76,7 @@ public enum InstaxKit {
 }
 
 /// Printer detection errors.
-public enum PrinterDetectionError: Error, CustomStringConvertible {
+public enum PrinterDetectionError: Error, CustomStringConvertible, LocalizedError {
   case unknownModel(String)
 
   public var description: String {
@@ -82,4 +85,6 @@ public enum PrinterDetectionError: Error, CustomStringConvertible {
       "Unknown printer model: \(name). Expected SP-1, SP-2, or SP-3."
     }
   }
+
+  public var errorDescription: String? { description }
 }

@@ -1,5 +1,5 @@
 /// Message types for Instax protocol communication.
-public enum PacketType: UInt8, Sendable {
+public enum PacketType: UInt8, Sendable, Equatable {
   case specifications = 79
   case reset = 80
   case prepImage = 81
@@ -16,7 +16,7 @@ public enum PacketType: UInt8, Sendable {
 }
 
 /// Message mode indicating direction of communication.
-public enum PacketMode: UInt8, Sendable {
+public enum PacketMode: UInt8, Sendable, Equatable {
   case command = 36 // Client to Printer
   case response = 42 // Printer to Client
 }

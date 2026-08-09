@@ -117,6 +117,35 @@ struct PacketTests {
     }
   }
 
+  @Test func rejectsUndersizedDeclaredLength() {
+    var packet = Data(repeating: 0, count: 16)
+    packet[0] = PacketMode.command.rawValue
+    packet[1] = PacketType.reset.rawValue
+    packet[2] = 0
+    packet[3] = 0
+
+    #expect(throws: PacketError.invalidLength) {
+      try decoder.decode(packet)
+    }
+  }
+
+  @Test func rejectsUnknownPacketMode() {
+    var packet = Data(repeating: 0, count: 16)
+    packet[0] = 0xFF
+    packet[1] = PacketType.reset.rawValue
+    packet[3] = 16
+
+    #expect(throws: PacketError.unknownPacketMode) {
+      try decoder.decode(packet)
+    }
+  }
+
+  @Test func rejectsTruncatedSpecificationsPayload() {
+    #expect(throws: PacketError.invalidPayload) {
+      try SpecificationsPayload.decode(from: Data(repeating: 0, count: 13), mode: .response)
+    }
+  }
+
   @Test func dataExtensions() {
     var data = Data()
     data.appendUInt16(0x1234)
@@ -131,6 +160,20 @@ struct PacketTests {
     #expect(!ResponseCode.printing.isError)
     #expect(ResponseCode.filmEmpty.isError)
     #expect(ResponseCode.batteryEmpty.isError)
+  }
+
+  @Test func responseMetadataIsClampedToProtocolBitWidths() throws {
+    let encoded = encoder.encodeResponse(
+      type: .printerVersion,
+      sessionTime: 1,
+      returnCode: .ready,
+      battery: 100,
+      printsRemaining: 100
+    )
+    let decoded = try decoder.decode(encoded)
+
+    #expect(decoded.header.battery == 7)
+    #expect(decoded.header.printsRemaining == 15)
   }
 
   @Test func printerModel() {

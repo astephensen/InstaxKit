@@ -73,7 +73,9 @@ public struct PacketEncoder: Sendable {
   }
 
   private func encodeBatteryAndPrints(battery: Int, prints: Int) -> UInt8 {
-    UInt8((battery << 4) | (prints & 0x0F))
+    let clampedBattery = min(max(battery, 0), 7)
+    let clampedPrints = min(max(prints, 0), 15)
+    return UInt8((clampedBattery << 4) | clampedPrints)
   }
 
   private func calculateChecksum(_ data: Data) -> UInt16 {

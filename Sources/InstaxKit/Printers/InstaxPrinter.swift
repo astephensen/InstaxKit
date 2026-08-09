@@ -106,7 +106,25 @@ final class InstaxPrinterBase: @unchecked Sendable {
 
     try await connection.send(commandData)
     let responseData = try await connection.receive()
-    return try decoder.decode(responseData)
+    let response = try decoder.decode(responseData)
+
+    guard response.header.mode == .response else {
+      throw PacketError.unexpectedPacketMode(expected: .response, actual: response.header.mode)
+    }
+    guard response.header.type == type else {
+      throw PacketError.unexpectedResponseType(expected: type, actual: response.header.type)
+    }
+    guard response.header.sessionTime == sessionTime else {
+      throw PacketError.mismatchedSession(expected: sessionTime, actual: response.header.sessionTime)
+    }
+    guard let returnCode = response.header.returnCode else {
+      throw PacketError.invalidPayload
+    }
+    if returnCode.isError {
+      throw PrintError.printerError(returnCode)
+    }
+
+    return response
   }
 
   func getPrinterVersion() async throws -> DecodedPacket {
@@ -165,33 +183,58 @@ final class InstaxPrinterBase: @unchecked Sendable {
     debugLog("Getting printer info...")
     try await connect()
 
-    defer {
-      Task { await close() }
+    do {
+      let version = try await getPrinterVersion()
+      let modelName = try await getModelName()
+      let specs = try await getSpecifications()
+      let printCount = try await getPrintCount()
+
+      let versionPayload = try version.decodePayload(VersionPayload.self)
+      let modelPayload = try modelName.decodePayload(ModelNamePayload.self)
+      let specsPayload = try specs.decodePayload(SpecificationsPayload.self)
+      let countPayload = try printCount.decodePayload(PrintCountPayload.self)
+
+      let info = PrinterInfo(
+        modelName: modelPayload.modelName,
+        firmware: versionPayload.firmware,
+        hardware: versionPayload.hardware,
+        battery: version.header.battery,
+        printsRemaining: version.header.printsRemaining,
+        totalPrints: countPayload.printHistory,
+        maxWidth: specsPayload.maxWidth,
+        maxHeight: specsPayload.maxHeight
+      )
+      await close()
+      return info
+    } catch {
+      await close()
+      throw error
     }
-
-    let version = try await getPrinterVersion()
-    let modelName = try await getModelName()
-    let specs = try await getSpecifications()
-    let printCount = try await getPrintCount()
-
-    let versionPayload = try version.decodePayload(VersionPayload.self)
-    let modelPayload = try modelName.decodePayload(ModelNamePayload.self)
-    let specsPayload = try specs.decodePayload(SpecificationsPayload.self)
-    let countPayload = try printCount.decodePayload(PrintCountPayload.self)
-
-    return PrinterInfo(
-      modelName: modelPayload.modelName,
-      firmware: versionPayload.firmware,
-      hardware: versionPayload.hardware,
-      battery: version.header.battery,
-      printsRemaining: version.header.printsRemaining,
-      totalPrints: countPayload.printHistory,
-      maxWidth: specsPayload.maxWidth,
-      maxHeight: specsPayload.maxHeight
-    )
   }
 
   func printImage(encodedData: Data, progress: @escaping @Sendable (PrintProgress) -> Void) async throws {
+    do {
+      try await performPrint(encodedData: encodedData, progress: progress)
+      await close()
+    } catch {
+      await close()
+      throw error
+    }
+  }
+
+  private func performPrint(
+    encodedData: Data,
+    progress: @escaping @Sendable (PrintProgress) -> Void
+  ) async throws {
+    let isValidSize = if model == .sp1 {
+      !encodedData.isEmpty
+    } else {
+      encodedData.count == model.imageWidth * model.imageHeight * 3
+    }
+    guard isValidSize, UInt64(encodedData.count) <= UInt64(UInt32.max) else {
+      throw PrintError.encodingFailed
+    }
+
     let segmentSize = model.segmentSize
     let totalSegments = (encodedData.count + segmentSize - 1) / segmentSize // Ceiling division
 
@@ -249,23 +292,12 @@ final class InstaxPrinterBase: @unchecked Sendable {
     // This is normal behavior, so we handle connection errors gracefully here.
     progress(PrintProgress(stage: .waitingForPrint, percentage: 90, message: "Waiting for print..."))
 
-    do {
-      try await Task.sleep(nanoseconds: 1_000_000_000)
-      try await connect()
-      _ = try await sendLockState()
-      _ = try await getPrinterVersion()
-      _ = try await getModelName()
+    let success = try await waitForPrintComplete(timeout: 30)
+    await close()
 
-      let success = try await waitForPrintComplete(timeout: 30)
-      await close()
-
-      if !success {
-        progress(PrintProgress(stage: .error("Timed out"), percentage: 100, message: "Print timed out"))
-        throw PrintError.timeout
-      }
-    } catch is ConnectionError {
-      // Connection errors after print initiation are normal - printer is busy printing
-      await close()
+    if !success {
+      progress(PrintProgress(stage: .error("Timed out"), percentage: 100, message: "Print timed out"))
+      throw PrintError.timeout
     }
 
     progress(PrintProgress(stage: .complete, percentage: 100, message: "Print complete!"))
@@ -273,14 +305,27 @@ final class InstaxPrinterBase: @unchecked Sendable {
 
   private func waitForPrintComplete(timeout: Int) async throws -> Bool {
     for _ in 0 ..< timeout {
+      try Task.checkCancellation()
+
       do {
+        if connection == nil {
+          try await connect()
+          _ = try await sendLockState()
+          _ = try await getPrinterVersion()
+          _ = try await getModelName()
+        }
+
         let status = try await sendType195()
         if status.header.returnCode == .ready {
           return true
         }
+      } catch is ConnectionError {
+        // Printers may refuse or close connections while actively ejecting. Retry until
+        // they become available again rather than treating a disconnect as completion.
+        await close()
       } catch {
-        // Connection errors during polling are normal - printer closes connection when done
-        return true
+        await close()
+        throw error
       }
       try await Task.sleep(nanoseconds: 1_000_000_000)
     }
@@ -289,8 +334,19 @@ final class InstaxPrinterBase: @unchecked Sendable {
 }
 
 /// Print-related errors.
-public enum PrintError: Error, Sendable {
+public enum PrintError: Error, Sendable, LocalizedError {
   case timeout
   case printerError(ResponseCode)
   case encodingFailed
+
+  public var errorDescription: String? {
+    switch self {
+    case .timeout:
+      "The printer did not finish before the operation timed out."
+    case let .printerError(code):
+      "Printer error: \(code.description)"
+    case .encodingFailed:
+      "The image could not be encoded for printing."
+    }
+  }
 }

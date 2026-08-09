@@ -96,7 +96,7 @@ public struct SpecificationsPayload: PacketPayload, Sendable {
   }
 
   public static func decode(from data: Data, mode: PacketMode) throws -> SpecificationsPayload {
-    guard data.count >= 8 else { throw PacketError.invalidPayload }
+    guard data.count >= 14 else { throw PacketError.invalidPayload }
     return SpecificationsPayload(
       maxWidth: data.uint16(at: 0),
       maxHeight: data.uint16(at: 2),
@@ -361,12 +361,39 @@ public struct LockStatePayload: PacketPayload, Sendable {
 }
 
 /// Packet encoding/decoding errors.
-public enum PacketError: Error, Sendable {
+public enum PacketError: Error, Sendable, LocalizedError, Equatable {
   case invalidLength
   case invalidChecksum
   case invalidEndBytes
   case invalidPayload
+  case unknownPacketMode
   case unknownPacketType
+  case unexpectedPacketMode(expected: PacketMode, actual: PacketMode)
+  case unexpectedResponseType(expected: PacketType, actual: PacketType)
+  case mismatchedSession(expected: UInt32, actual: UInt32)
+
+  public var errorDescription: String? {
+    switch self {
+    case .invalidLength:
+      "Invalid packet length"
+    case .invalidChecksum:
+      "Invalid packet checksum"
+    case .invalidEndBytes:
+      "Invalid packet terminator"
+    case .invalidPayload:
+      "Invalid packet payload"
+    case .unknownPacketMode:
+      "Unknown packet mode"
+    case .unknownPacketType:
+      "Unknown packet type"
+    case let .unexpectedPacketMode(expected, actual):
+      "Unexpected packet mode: expected \(expected), received \(actual)"
+    case let .unexpectedResponseType(expected, actual):
+      "Unexpected response type: expected \(expected), received \(actual)"
+    case let .mismatchedSession(expected, actual):
+      "Mismatched response session: expected \(expected), received \(actual)"
+    }
+  }
 }
 
 // MARK: - Data Extensions for Binary Operations

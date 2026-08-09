@@ -100,14 +100,8 @@ try await printer.print(image: cgImage) { progress in
 ```swift
 import InstaxKit
 
-// SP-1 (480x640, JPEG encoding)
-let printer = InstaxPrinter(model: .sp1)
-
-// SP-2 (600x800)
+// Select .sp1 (480×640), .sp2 (600×800), or .sp3 (800×800).
 let printer = InstaxPrinter(model: .sp2)
-
-// SP-3 (800x800, square)
-let printer = InstaxPrinter(model: .sp3)
 
 try await printer.print(image: cgImage) { progress in
   print("\(progress.percentage)% - \(progress.message)")
@@ -136,6 +130,7 @@ let info = try await printer.getInfo()
 
 ```swift
 struct PrintView: View {
+  let image: CGImage // Resize to the selected printer model's required dimensions.
   @State private var progress = 0
   @State private var message = "Ready"
 
@@ -150,7 +145,7 @@ struct PrintView: View {
   func printPhoto() async {
     let printer = InstaxPrinter(model: .sp2)
     do {
-      try await printer.print(imageAt: photoURL) { update in
+      try await printer.print(image: image) { update in
         Task { @MainActor in
           progress = update.percentage
           message = update.message
@@ -230,6 +225,8 @@ instax print photo.jpg --host 127.0.0.1
 # Or let it auto-detect the mock printer model
 instax print photo.jpg --host 127.0.0.1
 ```
+
+Tests can also depend on the `InstaxKitMock` library product and start `MockPrinter(port: 0)` to obtain an isolated, dynamically assigned test port.
 
 ## License
 

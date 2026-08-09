@@ -12,6 +12,10 @@ let package = Package(
       name: "InstaxKit",
       targets: ["InstaxKit"]
     ),
+    .library(
+      name: "InstaxKitMock",
+      targets: ["InstaxKitMock"]
+    ),
     .executable(
       name: "instax",
       targets: ["InstaxCLI"]
@@ -40,12 +44,19 @@ let package = Package(
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
       ]
     ),
+    .target(
+      name: "InstaxKitMock",
+      dependencies: ["InstaxKit"],
+      path: "Sources/InstaxMockServer"
+    ),
     .executableTarget(
       name: "InstaxMockServer",
       dependencies: [
         "InstaxKit",
+        "InstaxKitMock",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
-      ]
+      ],
+      path: "Sources/InstaxMockServerCLI"
     ),
     .executableTarget(
       name: "InstaxKitServer",
@@ -53,7 +64,7 @@ let package = Package(
     ),
     .testTarget(
       name: "InstaxKitTests",
-      dependencies: ["InstaxKit"],
+      dependencies: ["InstaxKit", "InstaxKitMock"],
       resources: [
         .copy("Resources"),
       ]
