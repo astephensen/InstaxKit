@@ -21,6 +21,15 @@ struct ImageEncoderTests {
     #expect(data[1600] < 64)
   }
 
+  @Test func preservesColorWhenConvertingDisplayP3InputForPrinting() throws {
+    let image = try makeDisplayP3Image(width: 600, height: 800)
+    let data = try InstaxImageEncoder(model: .sp2).encode(image: image)
+
+    #expect(abs(Int(data[0]) - 209) <= 3)
+    #expect(abs(Int(data[800]) - 61) <= 3)
+    #expect(abs(Int(data[1600]) - 28) <= 3)
+  }
+
   @Test func SP1JPEGCanBeDecodedByTheSameEncoder() throws {
     let image = try makeBGRAImage(width: 480, height: 640)
     let encoder = InstaxImageEncoder(model: .sp1)
@@ -64,6 +73,40 @@ struct ImageEncoderTests {
       throw ImageError.processingFailed
     }
     context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    guard let image = context.makeImage() else { throw ImageError.processingFailed }
+    return image
+  }
+
+  private func makeDisplayP3Image(width: Int, height: Int) throws -> CGImage {
+    guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+          let displayP3 = CGColorSpace(name: CGColorSpace.displayP3),
+          let sourceColor = CGColor(
+            colorSpace: sRGB,
+            components: [0.82, 0.24, 0.11, 1]
+          ),
+          let displayP3Color = sourceColor.converted(
+            to: displayP3,
+            intent: .relativeColorimetric,
+            options: nil
+          )
+    else {
+      throw ImageError.processingFailed
+    }
+
+    let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let context = CGContext(
+      data: nil,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: width * 4,
+      space: displayP3,
+      bitmapInfo: bitmapInfo
+    ) else {
+      throw ImageError.processingFailed
+    }
+    context.setFillColor(displayP3Color)
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     guard let image = context.makeImage() else { throw ImageError.processingFailed }
     return image
